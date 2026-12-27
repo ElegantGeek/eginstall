@@ -30,5 +30,5 @@ python3 -m py_compile cli/eginstall && python3 -m unittest discover -s tests -v�
 在对话中让 Agent 给已 ADB 在线的手机装 APK（如“把这个 APK 装到手机上并启动”“装完探一下 MCP 端口”）：先 eglink 的 E→D 连上设备，再由 Agent 按 eginstall skill 流程调用 eginstall install；也可直接运行 eginstall status / install / clean。设备不在线先回 eglink（E→D）；改 APK 走 mmcp。
 
 ## 版本与发布
-- 当前版本：1.0.0
+- 当前版本：1.0.1
 - 产物 / 下载：GitHub Releases：https://github.com/ElegantGeek/eginstall/releases
