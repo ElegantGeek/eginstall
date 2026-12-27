@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""eginstall - remote APK install over ADB (Python 3 stdlib only).
+
+Chain (device already online over ADB):
+  local MD5 -> chunked push -> device-side merge + md5sum check ->
+  pm install -r -> read back versionName -> optional launch / forward +
+  probe -> cleanup -> report.
+
+Does NOT connect devices, modify APKs, uninstall, clear data, or reboot.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+EXIT_OK = 0
+EXIT_NO_DEVICE = 1
+EXIT_APK_BAD = 2
+EXIT_PUSH_FAILED = 3
+EXIT_INSTALL_FAILED = 4
+EXIT_VERIFY_FAILED = 5
+EXIT_ENV = 6
+
+DEFAULT_CHUNK_BYTES = 1_400_000
+ADB_TIMEOUT = 60.0
+PROBE_TIMEOUT = 10.0
+REMOTE_TMP_PREFIX = "/data/local/tmp/eginstall-"
+
+PM_MARKERS = ("INSTALL_FAILED_UPDATE_INCOMPATIBLE", "INSTALL_FAILED_VERSION_DOWNGRADE")
+
+
+class UsageError(Exception):
+    """Raised instead of argparse's default exit(2)."""
+
+
+class ArgParser(argparse.ArgumentParser):
+    def error(self, message):  # noqa: D401 - argparse hook
+        raise UsageError(message)
+
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+
+def _fmt_value(value):
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return str(value)
+
+
+def emit(payload, as_json):
+    """Print one machine-readable line: JSON object or key=value pairs."""
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return
+    parts = []
+    for key, value in payload.items():
+        if value is None:
+            continue
+        parts.append(f"{key}={_fmt_value(value)}")
+    print(" ".join(parts))
+
+
+# ---------------------------------------------------------------------------
+# adb / device helpers
+# ---------------------------------------------------------------------------
+
+
+def find_adb(env=None, home=None):
+    """Locate adb: PATH first, then Android SDK platform-tools locations."""
+    env = os.environ if env is None else env
+    home = Path(home) if home is not None else Path.home()
+
+    found = shutil.which("adb", path=env.get("PATH", os.defpath))
+    if found and os.path.isfile(found) and os.access(found, os.X_OK):
+        return found
+
+    roots = []
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        value = env.get(var)
+        if value:
+            roots.append(Path(value).expanduser())
+    roots.extend(
+        [
+            home / "android-sdk",
+            home / "Android" / "Sdk",
+            home / "android" / "sdk",
+            home / "Library" / "Android" / "sdk",
+            home / "sdk",
+        ]
+    )
+    for root in roots:
+        candidate = root / "platform-tools" / "adb"
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def run_adb(adb, args, timeout=ADB_TIMEOUT):
+    """Run adb with args; return (returncode, combined_output)."""
+    try:
+        proc = subprocess.run(
+            [adb, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    except OSError as exc:
+        return 127, str(exc)
+    output = (proc.stdout or "") + (proc.stderr or "")
+    return proc.returncode, output
+
+
+def parse_devices(output):
+    """Parse `adb devices` output into [(serial, state), ...]."""
+    devices = []
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("*"):
+            continue
+        lower = line.lower()
+        if lower.startswith("list of devices") or lower.startswith("adb server"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            devices.append((parts[0], parts[1]))
+    return devices
+
+
+def select_serial(devices, expected=None):
+    """Return (serial, None) or ("", "no_device").
+
+    Exit 1 covers: no online device, multiple online devices without
+    --serial, or --serial given but not online.
+    """
+    online = [serial for serial, state in devices if state == "device"]
+    if expected:
+        if expected in online:
+            return expected, None
+        return "", "no_device"
+    if len(online) == 1:
+        return online[0], None
+    return "", "no_device"
+
+
+def list_devices(adb):
+    _rc, output = run_adb(adb, ["devices"])
+    return parse_devices(output)
+
+
+# ---------------------------------------------------------------------------
+# Local APK helpers
+# ---------------------------------------------------------------------------
+
+
+def md5_file(path):
+    digest = hashlib.md5()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def find_aapt(env=None, home=None):
+    """Locate aapt: PATH first, then SDK build-tools directories."""
+    env = os.environ if env is None else env
+    home = Path(home) if home is not None else Path.home()
+
+    found = shutil.which("aapt", path=env.get("PATH", os.defpath))
+    if found and os.path.isfile(found) and os.access(found, os.X_OK):
+        return found
+
+    roots = []
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        value = env.get(var)
+        if value:
+            roots.append(Path(value).expanduser())
+    roots.extend([home / "android-sdk", home / "Android" / "Sdk"])
+    for root in roots:
+        build_tools = root / "build-tools"
+        try:
+            if not build_tools.is_dir():
+                continue
+            for tool_dir in sorted(build_tools.iterdir(), reverse=True):
+                candidate = tool_dir / "aapt"
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def read_package_from_apk(aapt, apk_path):
+    """Read package name via `aapt dump badging`; None when unavailable."""
+    if not aapt:
+        return None
+    _rc, output = run_adb(aapt, ["dump", "badging", str(apk_path)])
+    match = re.search(r"package: name='([^']+)'", output or "")
+    return match.group(1) if match else None
+
+
+# ---------------------------------------------------------------------------
+# Transfer / merge / checksum
+# ---------------------------------------------------------------------------
+
+
+def _push_one(adb, serial, local_path, remote_path):
+    rc, _output = run_adb(
+        adb, ["-s", serial, "push", local_path, remote_path]
+    )
+    return rc == 0
+
+
+def _push_with_retry(adb, serial, local_path, remote_path, attempts=2):
+    """Push one file; retry the same slice once on failure."""
+    for attempt in range(attempts):
+        if _push_one(adb, serial, local_path, remote_path):
+            return True
+        if attempt == attempts - 1:
+            return False
+    return False
+
+
+def _split_local_parts(apk_path, chunk_bytes, work_dir):
+    """Split APK into local part files; return list of (local_path, name)."""
+    parts = []
+    index = 0
+    with open(apk_path, "rb") as handle:
+        while True:
+            data = handle.read(chunk_bytes)
+            if not data:
+                break
+            name = f"part-{index:03d}"
+            local = Path(work_dir) / name
+            local.write_bytes(data)
+            parts.append((str(local), name))
+            index += 1
+    return parts
+
+
+def _attempt_transfer(adb, serial, apk_path, chunk_bytes, remote_dir):
+    """One transfer attempt at the given chunk size.
+
+    Returns (ok, chunks, work_dir). Single-piece APK pushes directly to
+    merged.apk; larger APKs are split, pushed slice by slice, then merged
+    on the device shell.
+    """
+    size = Path(apk_path).stat().st_size
+    run_adb(adb, ["-s", serial, "shell", f"mkdir -p {remote_dir}"])
+
+    work_dir = tempfile.mkdtemp(prefix="eginstall-")
+    try:
+        if size <= chunk_bytes:
+            if not _push_with_retry(
+                adb, serial, str(apk_path), f"{remote_dir}/merged.apk"
+            ):
+                return False, 1, work_dir
+            return True, 1, work_dir
+
+        parts = _split_local_parts(apk_path, chunk_bytes, work_dir)
+        for local_path, name in parts:
+            if not _push_with_retry(
+                adb, serial, local_path, f"{remote_dir}/{name}"
+            ):
+                return False, len(parts), work_dir
+        # Merge on the device shell (redirection runs on device).
+        rc, _output = run_adb(
+            adb,
+            [
+                "-s",
+                serial,
+                "shell",
+                f"cat {remote_dir}/part-* > {remote_dir}/merged.apk",
+            ],
+        )
+        if rc != 0:
+            return False, len(parts), work_dir
+        return True, len(parts), work_dir
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _remote_md5(adb, serial, remote_dir):
+    rc, output = run_adb(
+        adb, ["-s", serial, "shell", f"md5sum {remote_dir}/merged.apk"]
+    )
+    if rc != 0:
+        return None
+    match = re.match(r"([0-9a-fA-F]{32})", (output or "").strip())
+    return match.group(1).lower() if match else None
+
+
+def transfer_apk(adb, serial, apk_path, chunk_bytes, remote_dir):
+    """Transfer with per-slice retry, then one whole-transfer retry at half
+    the chunk size. Returns (ok, chunks).
+    """
+    current_chunk = chunk_bytes
+    for round_index in (1, 2):
+        ok, chunks, _work_dir = _attempt_transfer(
+            adb, serial, apk_path, current_chunk, remote_dir
+        )
+        if ok:
+            return True, chunks
+        if round_index == 1:
+            current_chunk = max(current_chunk // 2, 1)
+            continue
+        return False, 0
+    return False, 0
+
+
+# ---------------------------------------------------------------------------
+# Verify helpers
+# ---------------------------------------------------------------------------
+
+
+def classify_install_failure(output):
+    """Identify the known install failure markers for reporting only."""
+    text = output or ""
+    if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in text:
+        return "signature_mismatch", "旧版签名不一致，需先卸载旧版（先询问用户，不自动卸载）"
+    if "INSTALL_FAILED_VERSION_DOWNGRADE" in text:
+        return "version_downgrade", "降级安装，需先卸载旧版（先询问用户，不自动卸载）"
+    return "install_failed", "pm install 未返回 Success"
+
+
+def read_version_name(adb, serial, package):
+    """Parse versionName from `dumpsys package`; None when unavailable."""
+    if not package:
+        return None
+    _rc, output = run_adb(
+        adb, ["-s", serial, "shell", f"dumpsys package {package}"]
+    )
+    match = re.search(r"versionName=(\S+)", output or "")
+    return match.group(1) if match else None
+
+
+def http_probe(url, timeout=PROBE_TIMEOUT):
+    """HTTP GET. Any HTTP response (including 401/403) counts online;
+    connection failure / timeout counts offline."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout):
+            return True
+    except urllib.error.HTTPError:
+        return True
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def parse_forward(token):
+    """Split 'localPort:remotePort' into (local, remote) ints or None."""
+    if not token or ":" not in token:
+        return None
+    local_text, remote_text = token.rsplit(":", 1)
+    if not local_text.strip().isdigit() or not remote_text.strip().isdigit():
+        return None
+    local, remote = int(local_text), int(remote_text)
+    if not (1 <= local <= 65535 and 1 <= remote <= 65535):
+        return None
+    return local, remote
+
+
+# ---------------------------------------------------------------------------
+# Cleanup
+# ---------------------------------------------------------------------------
+
+
+def cleanup_remote_dir(adb, serial, remote_dir):
+    if remote_dir:
+        run_adb(
+            adb, ["-s", serial, "shell", f"rm -rf {remote_dir}"]
+        )
+
+
+def cleanup_forward(adb, serial, local_port):
+    if local_port is not None:
+        run_adb(
+            adb, ["-s", serial, "forward", "--remove", f"tcp:{local_port}"]
+        )
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+def cmd_status(adb, serial_opt, as_json):
+    devices = list_devices(adb)
+    serial, err = select_serial(devices, serial_opt)
+    if err:
+        emit({"status": "disconnected", "error": "no_device"}, as_json)
+        return EXIT_NO_DEVICE
+    emit({"status": "connected", "serial": serial}, as_json)
+    return EXIT_OK
+
+
+def cmd_install(adb, as_json, apk_path, serial_opt, chunk_bytes, package_opt,
+                launch, forward_opt, probe_url, keep):
+    devices = list_devices(adb)
+    serial, err = select_serial(devices, serial_opt)
+    if err:
+        emit({"status": "failed", "error": "no_device", "stage": "select_device"}, as_json)
+        return EXIT_NO_DEVICE
+
+    apk = Path(apk_path)
+    if (
+        not apk.is_file()
+        or not os.access(apk, os.R_OK)
+        or apk.stat().st_size == 0
+    ):
+        emit(
+            {"status": "failed", "error": "apk_read", "stage": "read_apk", "apk": str(apk)},
+            as_json,
+        )
+        return EXIT_APK_BAD
+
+    apk_md5 = md5_file(apk)
+    remote_dir = REMOTE_TMP_PREFIX + str(int(time.time()))
+    chunks = 0
+
+    # Resolve package name: --package first, then aapt; unknown stays unknown.
+    package = package_opt
+    if not package:
+        aapt = find_aapt()
+        package = read_package_from_apk(aapt, apk)
+
+    # 1) Transfer: chunked push -> device-side merge.
+    ok, chunks = transfer_apk(adb, serial, apk, chunk_bytes, remote_dir)
+    if not ok:
+        cleanup_remote_dir(adb, serial, remote_dir)
+        emit(
+            {
+                "status": "failed",
+                "error": "push_failed",
+                "stage": "transfer",
+                "serial": serial,
+                "remote_dir": remote_dir,
+            },
+            as_json,
+        )
+        return EXIT_PUSH_FAILED
+
+    # 2) Checksum: compare local MD5 with device-side md5sum; on mismatch
+    #    re-push + re-merge once, then stop without installing.
+    remote_md5 = _remote_md5(adb, serial, remote_dir)
+    if remote_md5 != apk_md5:
+        ok, chunks, _work_dir = _attempt_transfer(
+            adb, serial, apk, chunk_bytes, remote_dir
+        )
+        remote_md5 = _remote_md5(adb, serial, remote_dir) if ok else None
+    if remote_md5 != apk_md5:
+        cleanup_remote_dir(adb, serial, remote_dir)
+        emit(
+            {
+                "status": "failed",
+                "error": "md5_mismatch",
+                "stage": "checksum",
+                "serial": serial,
+                "remote_dir": remote_dir,
+                "local_md5": apk_md5,
+                "remote_md5": remote_md5,
+            },
+            as_json,
+        )
+        return EXIT_PUSH_FAILED
+
+    # 3) Install.
+    rc, output = run_adb(
+        adb, ["-s", serial, "shell", f"pm install -r {remote_dir}/merged.apk"]
+    )
+    if "Success" not in (output or ""):
+        kind, hint = classify_install_failure(output)
+        cleanup_remote_dir(adb, serial, remote_dir)
+        emit(
+            {
+                "status": "failed",
+                "error": kind,
+                "stage": "install",
+                "serial": serial,
+                "hint": hint,
+                "package": package,
+            },
+            as_json,
+        )
+        return EXIT_INSTALL_FAILED
+
+    # 4) Verify: read back versionName.
+    version_name = read_version_name(adb, serial, package)
+    if version_name is None:
+        cleanup_remote_dir(adb, serial, remote_dir)
+        emit(
+            {
+                "status": "failed",
+                "error": "version_name_missing",
+                "stage": "verify",
+                "serial": serial,
+                "package": package,
+            },
+            as_json,
+        )
+        return EXIT_VERIFY_FAILED
+
+    # 5) Optional launch.
+    if launch:
+        rc, output = run_adb(
+            adb, ["-s", serial, "shell", f"am start -n {launch}"]
+        )
+        if rc != 0 or "Error" in (output or "") or "Exception" in (output or ""):
+            cleanup_forward(adb, serial, None)
+            cleanup_remote_dir(adb, serial, remote_dir)
+            emit(
+                {
+                    "status": "failed",
+                    "error": "launch_failed",
+                    "stage": "launch",
+                    "serial": serial,
+                    "component": launch,
+                },
+                as_json,
+            )
+            return EXIT_VERIFY_FAILED
+
+    # 6) Optional forward + probe (forward is always removed afterward).
+    forward_local = None
+    if forward_opt:
+        parsed = parse_forward(forward_opt)
+        if parsed is None:
+            cleanup_remote_dir(adb, serial, remote_dir)
+            emit(
+                {"status": "failed", "error": "bad_args", "stage": "forward",
+                 "detail": "forward_needs_localPort:remotePort"},
+                as_json,
+            )
+            return EXIT_ENV
+        forward_local, forward_remote = parsed
+        rc, _output = run_adb(
+            adb,
+            ["-s", serial, "forward", f"tcp:{forward_local}", f"tcp:{forward_remote}"],
+        )
+        if rc != 0:
+            cleanup_remote_dir(adb, serial, remote_dir)
+            emit(
+                {
+                    "status": "failed",
+                    "error": "forward_failed",
+                    "stage": "forward",
+                    "serial": serial,
+                    "forward": forward_opt,
+                },
+                as_json,
+            )
+            return EXIT_VERIFY_FAILED
+
+    if probe_url:
+        if not http_probe(probe_url):
+            cleanup_forward(adb, serial, forward_local)
+            cleanup_remote_dir(adb, serial, remote_dir)
+            emit(
+                {
+                    "status": "failed",
+                    "error": "probe_failed",
+                    "stage": "probe",
+                    "serial": serial,
+                    "probe_url": probe_url,
+                },
+                as_json,
+            )
+            return EXIT_VERIFY_FAILED
+
+    cleanup_forward(adb, serial, forward_local)
+
+    # 7) Cleanup remote temp dir unless --keep.
+    cleaned = 1
+    if keep:
+        cleaned = 0
+    else:
+        cleanup_remote_dir(adb, serial, remote_dir)
+
+    emit(
+        {
+            "status": "installed",
+            "serial": serial,
+            "package": package,
+            "version_name": version_name,
+            "md5": apk_md5,
+            "chunks": chunks,
+            "cleaned": cleaned,
+            "remote_dir": remote_dir if keep else None,
+        },
+        as_json,
+    )
+    return EXIT_OK
+
+
+def cmd_clean(adb, serial_opt, as_json):
+    devices = list_devices(adb)
+    serial, err = select_serial(devices, serial_opt)
+    if err:
+        emit({"status": "failed", "error": "no_device", "stage": "select_device"}, as_json)
+        return EXIT_NO_DEVICE
+
+    run_adb(adb, ["-s", serial, "shell", "rm -rf /data/local/tmp/eginstall-*"])
+
+    # Remove residual forwards for this serial.
+    _rc, output = run_adb(adb, ["-s", serial, "forward", "--list"])
+    for line in (output or "").splitlines():
+        tokens = line.split()
+        if len(tokens) < 2:
+            continue
+        if tokens[0] != serial:
+            continue
+        local_forward = tokens[1]
+        run_adb(
+            adb, ["-s", serial, "forward", "--remove", local_forward]
+        )
+
+    emit({"status": "cleaned", "serial": serial}, as_json)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# CLI entry
+# ---------------------------------------------------------------------------
+
+
+def build_parser():
+    parser = ArgParser(
+        prog="eginstall",
+        description="EG Install · 远程装 APK（设备已 ADB 在线之后的安装链路）",
+    )
+    parser.add_argument("--json", action="store_true",
+                        help="输出单行 JSON（默认单行 key=value）")
+    sub = parser.add_subparsers(dest="command")
+
+    p_status = sub.add_parser("status", help="查看是否已有在线 ADB 设备")
+    p_status.add_argument("--serial", help="adb devices 中的设备地址")
+    p_status.add_argument("--json", action="store_true", help="单行 JSON")
+
+    p_install = sub.add_parser("install", help="推送并安装 APK")
+    p_install.add_argument("apk", help="本地 APK 路径")
+    p_install.add_argument("--serial", help="adb devices 中的设备地址")
+    p_install.add_argument("--chunk-bytes", dest="chunk_bytes", type=int,
+                          default=DEFAULT_CHUNK_BYTES,
+                          help=f"分片字节数（默认 {DEFAULT_CHUNK_BYTES}）")
+    p_install.add_argument("--package", help="包名（缺省尝试 aapt 读取）")
+    p_install.add_argument("--launch", metavar="PKG/.Activity",
+                          help="安装后 am start -n 启动组件")
+    p_install.add_argument("--forward", metavar="L:R",
+                          help="adb forward tcp:L tcp:R，结束后自动移除")
+    p_install.add_argument("--probe-url", dest="probe_url",
+                          help="转发后 HTTP GET 探活（任意 HTTP 响应含 401 算在线）")
+    p_install.add_argument("--keep", action="store_true",
+                          help="保留手机端临时目录（默认结束即删）")
+    p_install.add_argument("--json", action="store_true", help="单行 JSON")
+
+    p_clean = sub.add_parser("clean", help="清理手机端临时目录与残留 forward")
+    p_clean.add_argument("--serial", help="adb devices 中的设备地址")
+    p_clean.add_argument("--json", action="store_true", help="单行 JSON")
+
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except UsageError as exc:
+        emit({"status": "failed", "error": "bad_args", "detail": str(exc)},
+             "--json" in argv)
+        return EXIT_ENV
+
+    as_json = bool(getattr(args, "json", False))
+
+    if not args.command:
+        emit({"status": "failed", "error": "bad_args", "detail": "missing command"}, as_json)
+        return EXIT_ENV
+
+    adb = find_adb()
+    if not adb:
+        emit({"status": "failed", "error": "no_adb"}, as_json)
+        return EXIT_ENV
+
+    if args.command == "status":
+        return cmd_status(adb, args.serial, as_json)
+    if args.command == "install":
+        if args.chunk_bytes is not None and args.chunk_bytes <= 0:
+            emit({"status": "failed", "error": "bad_args",
+                  "detail": "chunk_bytes_must_be_positive"}, as_json)
+            return EXIT_ENV
+        if args.forward and parse_forward(args.forward) is None:
+            emit({"status": "failed", "error": "bad_args",
+                  "detail": "forward_needs_localPort:remotePort"}, as_json)
+            return EXIT_ENV
+        return cmd_install(
+            adb, as_json,
+            apk_path=args.apk,
+            serial_opt=args.serial,
+            chunk_bytes=args.chunk_bytes,
+            package_opt=args.package,
+            launch=args.launch,
+            forward_opt=args.forward,
+            probe_url=args.probe_url,
+            keep=args.keep,
+        )
+    if args.command == "clean":
+        return cmd_clean(adb, args.serial, as_json)
+
+    emit({"status": "failed", "error": "bad_args"}, as_json)
+    return EXIT_ENV
+
+
+if __name__ == "__main__":
+    sys.exit(main())
