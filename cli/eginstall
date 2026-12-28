@@ -74,6 +74,11 @@ def emit(payload, as_json):
     print(" ".join(parts))
 
 
+def eprint(message):
+    """Progress / heartbeat lines go to stderr; stdout stays machine-readable."""
+    print(message, file=sys.stderr, flush=True)
+
+
 # ---------------------------------------------------------------------------
 # adb / device helpers
 # ---------------------------------------------------------------------------
@@ -223,17 +228,37 @@ def read_package_from_apk(aapt, apk_path):
 # ---------------------------------------------------------------------------
 
 
-def _push_one(adb, serial, local_path, remote_path):
-    rc, _output = run_adb(
-        adb, ["-s", serial, "push", local_path, remote_path]
-    )
-    return rc == 0
+def _push_one(adb, serial, local_path, remote_path, label=""):
+    """Push one file; emit a stderr heartbeat every 5s while waiting."""
+    try:
+        proc = subprocess.Popen(
+            [adb, "-s", serial, "push", local_path, remote_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+    start = time.time()
+    next_beat = 5.0
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return rc == 0
+        elapsed = time.time() - start
+        if elapsed >= ADB_TIMEOUT:
+            proc.kill()
+            proc.wait()
+            return False
+        if elapsed >= next_beat:
+            eprint(f"[eginstall] {label} waiting {int(elapsed)}s")
+            next_beat += 5.0
+        time.sleep(0.1)
 
 
-def _push_with_retry(adb, serial, local_path, remote_path, attempts=2):
+def _push_with_retry(adb, serial, local_path, remote_path, attempts=2, label=""):
     """Push one file; retry the same slice once on failure."""
     for attempt in range(attempts):
-        if _push_one(adb, serial, local_path, remote_path):
+        if _push_one(adb, serial, local_path, remote_path, label=label):
             return True
         if attempt == attempts - 1:
             return False
@@ -270,18 +295,29 @@ def _attempt_transfer(adb, serial, apk_path, chunk_bytes, remote_dir):
     work_dir = tempfile.mkdtemp(prefix="eginstall-")
     try:
         if size <= chunk_bytes:
+            label = f"push {Path(apk_path).name} ({size}B)"
+            eprint(f"[eginstall] {label}")
+            t0 = time.time()
             if not _push_with_retry(
-                adb, serial, str(apk_path), f"{remote_dir}/merged.apk"
+                adb, serial, str(apk_path), f"{remote_dir}/merged.apk", label=label
             ):
+                eprint(f"[eginstall] {label} failed {time.time() - t0:.1f}s")
                 return False, 1, work_dir
+            eprint(f"[eginstall] {label} ok {time.time() - t0:.1f}s")
             return True, 1, work_dir
 
         parts = _split_local_parts(apk_path, chunk_bytes, work_dir)
-        for local_path, name in parts:
+        total = len(parts)
+        for idx, (local_path, name) in enumerate(parts, 1):
+            label = f"push chunk {idx}/{total}"
+            eprint(f"[eginstall] {label} ({Path(local_path).stat().st_size}B)")
+            t0 = time.time()
             if not _push_with_retry(
-                adb, serial, local_path, f"{remote_dir}/{name}"
+                adb, serial, local_path, f"{remote_dir}/{name}", label=label
             ):
-                return False, len(parts), work_dir
+                eprint(f"[eginstall] chunk {idx}/{total} failed {time.time() - t0:.1f}s")
+                return False, total, work_dir
+            eprint(f"[eginstall] chunk {idx}/{total} ok {time.time() - t0:.1f}s")
         # Merge on the device shell (redirection runs on device).
         rc, _output = run_adb(
             adb,
@@ -300,13 +336,18 @@ def _attempt_transfer(adb, serial, apk_path, chunk_bytes, remote_dir):
 
 
 def _remote_md5(adb, serial, remote_dir):
-    rc, output = run_adb(
-        adb, ["-s", serial, "shell", f"md5sum {remote_dir}/merged.apk"]
-    )
-    if rc != 0:
-        return None
-    match = re.match(r"([0-9a-fA-F]{32})", (output or "").strip())
-    return match.group(1).lower() if match else None
+    """Read remote md5sum; retry up to 3 times on shell/transport hiccups."""
+    for attempt in range(3):
+        rc, output = run_adb(
+            adb, ["-s", serial, "shell", f"md5sum {remote_dir}/merged.apk"]
+        )
+        if rc == 0:
+            match = re.match(r"([0-9a-fA-F]{32})", (output or "").strip())
+            if match:
+                return match.group(1).lower()
+        if attempt < 2:
+            time.sleep(0.5)
+    return None
 
 
 def transfer_apk(adb, serial, apk_path, chunk_bytes, remote_dir):
@@ -414,6 +455,7 @@ def cmd_status(adb, serial_opt, as_json):
 
 def cmd_install(adb, as_json, apk_path, serial_opt, chunk_bytes, package_opt,
                 launch, forward_opt, probe_url, keep):
+    start_ts = time.time()
     devices = list_devices(adb)
     serial, err = select_serial(devices, serial_opt)
     if err:
@@ -427,7 +469,13 @@ def cmd_install(adb, as_json, apk_path, serial_opt, chunk_bytes, package_opt,
         or apk.stat().st_size == 0
     ):
         emit(
-            {"status": "failed", "error": "apk_read", "stage": "read_apk", "apk": str(apk)},
+            {
+                "status": "failed",
+                "error": "apk_read",
+                "stage": "read_apk",
+                "apk": str(apk),
+                "elapsed_s": int(time.time() - start_ts),
+            },
             as_json,
         )
         return EXIT_APK_BAD
@@ -453,6 +501,7 @@ def cmd_install(adb, as_json, apk_path, serial_opt, chunk_bytes, package_opt,
                 "stage": "transfer",
                 "serial": serial,
                 "remote_dir": remote_dir,
+                "elapsed_s": int(time.time() - start_ts),
             },
             as_json,
         )
@@ -466,6 +515,21 @@ def cmd_install(adb, as_json, apk_path, serial_opt, chunk_bytes, package_opt,
             adb, serial, apk, chunk_bytes, remote_dir
         )
         remote_md5 = _remote_md5(adb, serial, remote_dir) if ok else None
+    if remote_md5 is None:
+        cleanup_remote_dir(adb, serial, remote_dir)
+        emit(
+            {
+                "status": "failed",
+                "error": "md5_unreadable",
+                "stage": "checksum",
+                "serial": serial,
+                "remote_dir": remote_dir,
+                "local_md5": apk_md5,
+                "elapsed_s": int(time.time() - start_ts),
+            },
+            as_json,
+        )
+        return EXIT_PUSH_FAILED
     if remote_md5 != apk_md5:
         cleanup_remote_dir(adb, serial, remote_dir)
         emit(
@@ -477,6 +541,7 @@ def cmd_install(adb, as_json, apk_path, serial_opt, chunk_bytes, package_opt,
                 "remote_dir": remote_dir,
                 "local_md5": apk_md5,
                 "remote_md5": remote_md5,
+                "elapsed_s": int(time.time() - start_ts),
             },
             as_json,
         )
@@ -497,6 +562,7 @@ def cmd_install(adb, as_json, apk_path, serial_opt, chunk_bytes, package_opt,
                 "serial": serial,
                 "hint": hint,
                 "package": package,
+                "elapsed_s": int(time.time() - start_ts),
             },
             as_json,
         )
@@ -513,30 +579,21 @@ def cmd_install(adb, as_json, apk_path, serial_opt, chunk_bytes, package_opt,
                 "stage": "verify",
                 "serial": serial,
                 "package": package,
+                "elapsed_s": int(time.time() - start_ts),
             },
             as_json,
         )
         return EXIT_VERIFY_FAILED
 
-    # 5) Optional launch.
+    # 5) Optional launch: a failed `am start` is a warning, not an install
+    #    failure — the APK is already installed (e.g. lock screen blocks it).
+    launch_state = None
     if launch:
         rc, output = run_adb(
             adb, ["-s", serial, "shell", f"am start -n {launch}"]
         )
-        if rc != 0 or "Error" in (output or "") or "Exception" in (output or ""):
-            cleanup_forward(adb, serial, None)
-            cleanup_remote_dir(adb, serial, remote_dir)
-            emit(
-                {
-                    "status": "failed",
-                    "error": "launch_failed",
-                    "stage": "launch",
-                    "serial": serial,
-                    "component": launch,
-                },
-                as_json,
-            )
-            return EXIT_VERIFY_FAILED
+        ok = rc == 0 and "Error" not in (output or "") and "Exception" not in (output or "")
+        launch_state = "started" if ok else "failed"
 
     # 6) Optional forward + probe (forward is always removed afterward).
     forward_local = None
@@ -594,19 +651,20 @@ def cmd_install(adb, as_json, apk_path, serial_opt, chunk_bytes, package_opt,
     else:
         cleanup_remote_dir(adb, serial, remote_dir)
 
-    emit(
-        {
-            "status": "installed",
-            "serial": serial,
-            "package": package,
-            "version_name": version_name,
-            "md5": apk_md5,
-            "chunks": chunks,
-            "cleaned": cleaned,
-            "remote_dir": remote_dir if keep else None,
-        },
-        as_json,
-    )
+    payload = {
+        "status": "installed",
+        "serial": serial,
+        "package": package,
+        "version_name": version_name,
+        "md5": apk_md5,
+        "chunks": chunks,
+        "cleaned": cleaned,
+        "remote_dir": remote_dir if keep else None,
+        "elapsed_s": int(time.time() - start_ts),
+    }
+    if launch_state is not None:
+        payload["launch"] = launch_state
+    emit(payload, as_json)
     return EXIT_OK
 
 

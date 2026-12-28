@@ -138,6 +138,9 @@ if command == "shell":
         sys.exit(0)
 
     if cmd.startswith("md5sum "):
+        if state.get("md5_unreadable"):
+            print("error: closed", file=sys.stderr)
+            sys.exit(1)
         target = dev_path(cmd[len("md5sum "):].strip())
         digest = md5_bytes(target.read_bytes())
         if state["md5_mismatch"] or state.get("md5_mismatch_times", 0) > 0:
@@ -248,6 +251,7 @@ class EginstallTestCase(unittest.TestCase):
             "push_fail_times": 0,
             "md5_mismatch": False,
             "md5_mismatch_times": 0,
+            "md5_unreadable": False,
             "install_rc": 0,
             "install_output": "Success",
             "dumpsys_version": "1.0.0",
@@ -474,15 +478,47 @@ class InstallTests(EginstallTestCase):
             any("am start -n" in s for s in self.shell_calls(self.read_calls()))
         )
 
-    def test_launch_failure_exit5(self):
+    def test_launch_failure_warns_but_still_installed(self):
         self.write_state(launch_fail=True)
         apk = self.make_apk()
         proc = self.run_cli(
             "install", str(apk), "--package", "com.fake",
             "--launch", "com.fake/.MainActivity",
         )
-        self.assertEqual(proc.returncode, 5, proc.stdout + proc.stderr)
-        self.assertEqual(self.parse_kv(proc.stdout)["error"], "launch_failed")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = self.parse_kv(proc.stdout)
+        self.assertEqual(data["status"], "installed")
+        self.assertEqual(data["launch"], "failed")
+
+    def test_launch_success_reports_started(self):
+        apk = self.make_apk()
+        proc = self.run_cli(
+            "install", str(apk), "--package", "com.fake",
+            "--launch", "com.fake/.MainActivity",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.parse_kv(proc.stdout)["launch"], "started")
+
+    def test_md5_unreadable_exit3(self):
+        self.write_state(md5_unreadable=True)
+        apk = self.make_apk()
+        proc = self.run_cli("install", str(apk), "--package", "com.fake")
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        data = self.parse_kv(proc.stdout)
+        self.assertEqual(data["error"], "md5_unreadable")
+        self.assertEqual(data["stage"], "checksum")
+        self.assertIn("elapsed_s", data)
+
+    def test_chunk_progress_on_stderr(self):
+        apk = self.make_apk(size=600)
+        proc = self.run_cli(
+            "install", str(apk), "--package", "com.fake",
+            "--chunk-bytes", "200",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("[eginstall] push chunk 1/3", proc.stderr)
+        self.assertIn("[eginstall] chunk 3/3 ok", proc.stderr)
+        self.assertEqual(self.parse_kv(proc.stdout)["status"], "installed")
 
     def test_keep_keeps_remote_dir(self):
         apk = self.make_apk()
